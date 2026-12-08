@@ -4,3 +4,13 @@ RTK_APP_ID=
 RTK_API_TOKEN=
 RTK_HOST_PRESET=
 RTK_VIEWER_PRESET=
+
+# Optional public-release gates & admin controls.
+# Set HOST_PASSCODE to restrict room creation to authorized hosts (unset to allow open creation).
+HOST_PASSCODE=
+
+# Optional Cloudflare Turnstile secret (also configure POPCORN_TURNSTILE_SITE_KEY & POPCORN_TURNSTILE_HOSTNAMES).
+TURNSTILE_SECRET=
+
+# Optional Bearer token for /api/admin/* (status, kill-switch pause, force-close). Disabled when unset.
+ADMIN_API_TOKEN=
