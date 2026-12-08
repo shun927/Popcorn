@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { PublicConfig } from '../shared/room';
+import type { PublicInfo } from '../shared/room';
 import { api } from './api';
 import { FocusHeading, Frame } from './ui';
 
@@ -19,8 +19,8 @@ export default function LegalPage({ kind }: { kind: LegalKind }) {
   useEffect(() => {
     let active = true;
     if (kind === 'licenses') return;
-    void api<PublicConfig>('/api/config').then(config => {
-      if (active) setReportUrl(config.reportUrl);
+    void api<PublicInfo>('/api/info').then(info => {
+      if (active) setReportUrl(info.reportUrl);
     }).catch(() => undefined);
     return () => { active = false; };
   }, [kind]);

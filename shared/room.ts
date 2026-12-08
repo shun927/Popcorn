@@ -36,6 +36,15 @@ export type ActiveRoomSummary = {
   reservedMinutes: number;
   mediaMode: MediaMode;
 };
+export type UnresolvedRoomSummary = {
+  roomId: string;
+  startedAt: number;
+  settledAt: number;
+  reservedMinutes: number;
+};
+export type PublicInfo = {
+  reportUrl: string | null;
+};
 export type QuotaStatus = {
   paused: boolean;
   activeRooms: number;

@@ -25,6 +25,7 @@ type RoomMeta = {
 
 export type InitializeOptions = {
   roomId?: string;
+  expiresAt?: number;
   durationMinutes?: number;
   maxViewers?: number;
   maxPosters?: number;
@@ -63,6 +64,7 @@ function matchesInvite(invite: string, stored: string | null): boolean {
 
 export class Room extends DurableObject<Cloudflare.Env> {
   private readonly sql: SqlStorage;
+  private schemaReady = false;
   private meetingCreation?: Promise<string>;
   private cleanup?: Promise<boolean>;
   private readonly mediaRequests = new Map<string, Promise<Result<{ token: string }>>>();
@@ -70,6 +72,10 @@ export class Room extends DurableObject<Cloudflare.Env> {
   constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
+  }
+
+  private ensureSchema(): void {
+    if (this.schemaReady) return;
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS room (
         singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -87,6 +93,7 @@ export class Room extends DurableObject<Cloudflare.Env> {
         UNIQUE (session_id, submission_id)
       );
     `);
+    this.schemaReady = true;
   }
 
   async initialize(title: string, options?: InitializeOptions): Promise<Result<SessionGrant>> {
@@ -98,13 +105,14 @@ export class Room extends DurableObject<Cloudflare.Env> {
       maxViewers: options?.maxViewers ?? DEFAULT_MAX_VIEWERS,
       maxPosters: options?.maxPosters ?? DEFAULT_MAX_POSTERS,
     };
-    const expiresAt = Date.now() + durationMinutes * 60 * 1000;
+    const expiresAt = options?.expiresAt ?? (Date.now() + durationMinutes * 60 * 1000);
     const token = crypto.randomUUID();
     const hash = await hashToken(token);
     if (this.readRoom()) return failure(409, 'bad_request');
     await this.ctx.storage.setAlarm(expiresAt);
     await this.ctx.storage.put(ROOM_META_KEY, meta);
     if (this.readRoom()) return failure(409, 'bad_request');
+    this.ensureSchema();
     this.ctx.storage.transactionSync(() => {
       this.sql.exec(`INSERT INTO room (singleton, title, expires_at, accepting, revision, media, viewer_invite, poster_invite)
         VALUES (1, ?, ?, 1, 0, ?, ?, ?)`, title, expiresAt, media.mode, crypto.randomUUID(), crypto.randomUUID());
@@ -190,11 +198,16 @@ export class Room extends DurableObject<Cloudflare.Env> {
     const room = this.readRoom();
     if (!room) return failure(404, 'not_found');
     this.markClosed(room);
+    // Reset attempt counter so an admin can explicitly recover a meeting after fixing credentials or outages.
+    await this.ctx.storage.delete(CLEANUP_ATTEMPTS_KEY);
     return success({ mediaEnded: await this.finishClosure() });
   }
 
   async startMedia(token: string | undefined): Promise<Result<{ token: string }>> {
-    const result = this.authorizeHash(await this.sessionHash(token), 'view');
+    const hash = await this.sessionHash(token);
+    const paused = await this.isServicePaused();
+    if (paused) return failure(503, 'service_paused');
+    const result = this.authorizeHash(hash, 'view');
     if (!result.ok) return result;
     const { room, session } = result.data;
     const configuration = mediaSettings(this.env);
@@ -247,7 +260,24 @@ export class Room extends DurableObject<Cloudflare.Env> {
   }
 
   private readRoom(): RoomRow | undefined {
+    if (!this.schemaReady) {
+      const exists = this.sql.exec<{ name: string }>(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'room'",
+      ).toArray().length > 0;
+      if (!exists) return undefined;
+      this.schemaReady = true;
+    }
     return this.sql.exec<RoomRow>('SELECT * FROM room WHERE singleton = 1').toArray()[0];
+  }
+
+  private async isServicePaused(): Promise<boolean> {
+    const quota = this.ctx.exports.Quota;
+    if (!quota) return false;
+    try {
+      return await quota.getByName('global').isPaused();
+    } catch {
+      return false;
+    }
   }
 
   private async readMeta(): Promise<RoomMeta> {
@@ -264,7 +294,8 @@ export class Room extends DurableObject<Cloudflare.Env> {
       this.ctx.storage.get<boolean>(MEDIA_STARTED_KEY),
       this.ctx.storage.get<number>(MEDIA_PEAK_KEY),
     ]);
-    const closedAt = this.readRoom()?.closed_at ?? Date.now();
+    // Use current time so retry delays while the external meeting stayed open are accounted for.
+    const closedAt = Date.now();
     try {
       await quota.getByName('global').settle(meta.roomId, {
         closedAt,
@@ -400,11 +431,11 @@ export class Room extends DurableObject<Cloudflare.Env> {
       throw new Error('RealtimeKit meeting creation is unresolved');
     }
     await storage.put(MEETING_CREATION_KEY, true);
-    await storage.put(MEDIA_STARTED_KEY, true);
     if (!this.activeRoom().ok) {
       await storage.delete(MEETING_CREATION_KEY);
       throw new Error('Room closed before RealtimeKit meeting creation');
     }
+    await storage.put(MEDIA_STARTED_KEY, true);
 
     let id: string;
     try {

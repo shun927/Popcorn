@@ -16,7 +16,7 @@ const realtimeKitEnv = {
 
 beforeEach(async () => {
   await runInDurableObject(exports.Quota.getByName('global'), async (_quota, state) => {
-    state.storage.sql.exec('DELETE FROM reservations; UPDATE settings SET paused = 0;');
+    state.storage.sql.exec('DELETE FROM reservations; DELETE FROM auth_failures; UPDATE settings SET paused = 0;');
     await state.storage.deleteAlarm();
   });
 });

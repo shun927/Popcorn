@@ -202,7 +202,7 @@ function ActiveRoom({ id, access }: { id: string; access: RoomAccess }) {
       live.applyPolicy(result.accepting);
     } catch (error) {
       if (error instanceof ApiError && error.code === 'room_closed') onClosed();
-      setStatus(errorMessage(error));
+      else setStatus(errorMessage(error));
     } finally {
       setBusy(false);
     }

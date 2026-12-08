@@ -52,9 +52,12 @@ HTTPSの承認画面で `node not found` が出る場合は、ホストPCが参�
 1. **先行運用（限定ホスト）**: `HOST_PASSCODE` と `ADMIN_API_TOKEN` を設定して運用を開始し、実測で RealtimeKit の消費分・強制切断を確認します。
 2. **完全オープン切替**: Turnstile を有効化したうえで `HOST_PASSCODE` を削除すると、全体利用枠（日次/月次上限・同時開催数・IP日次制限）と Turnstile の保護下で登録なし公開へ切り替えられます。
 3. **管理者 API**（`ADMIN_API_TOKEN` 未設定時は無効）:
-   - `GET /api/admin/status` — 利用枠状況と開催中ルーム一覧の確認
-   - `PUT /api/admin/pause` (`{"paused": true}`) — 新規ルーム作成の緊急停止・再開
-   - `POST /api/admin/rooms/:id/close` — 任意ルームの強制終了と利用枠精算
+   - `GET /api/admin/status` — 利用枠状況・開催中ルーム・終了未確認ルーム・設定警告の確認
+   - `PUT /api/admin/pause` (`{"paused": true}`) — 新規ルーム作成および開催中ルームの新規メディア接続の緊急停止・再開
+   - `POST /api/admin/rooms/:id/close` — 任意ルームの強制終了（リトライ回数リセットによる復旧含む）と利用枠精算
+   - `POST /api/admin/close-all` — 開催中・未回収ルームの一括強制終了
+
+ビルド時環境変数（`POPCORN_*`）とシークレットの対応表は [v0.3 仕様書 §5](docs/specs/popcorn-spec-v0.3.md#5-環境変数シークレット一覧) を参照してください。
 
 ### 検証状況チェックリスト
 

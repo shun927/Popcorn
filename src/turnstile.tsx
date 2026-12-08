@@ -6,6 +6,7 @@ type TurnstileRenderOptions = {
   theme?: 'light' | 'dark' | 'auto';
   callback?: (token: string) => void;
   'expired-callback'?: () => void;
+  'timeout-callback'?: () => void;
   'error-callback'?: () => void;
 };
 
@@ -35,6 +36,7 @@ function loadTurnstile(): Promise<TurnstileApi> {
         else reject(new Error('Turnstile API unavailable'));
       }, { once: true });
       existing.addEventListener('error', () => {
+        existing.remove();
         scriptPromise = undefined;
         reject(new Error('Turnstile script failed to load'));
       }, { once: true });
@@ -47,11 +49,13 @@ function loadTurnstile(): Promise<TurnstileApi> {
     script.onload = () => {
       if (window.turnstile) resolve(window.turnstile);
       else {
+        script.remove();
         scriptPromise = undefined;
         reject(new Error('Turnstile API unavailable'));
       }
     };
     script.onerror = () => {
+      script.remove();
       scriptPromise = undefined;
       reject(new Error('Turnstile script failed to load'));
     };
@@ -82,6 +86,7 @@ export function TurnstileWidget({ siteKey, action, resetKey, onToken, onLoadErro
         theme: 'light',
         callback: token => callbacks.current.onToken(token),
         'expired-callback': () => callbacks.current.onToken(''),
+        'timeout-callback': () => callbacks.current.onToken(''),
         'error-callback': () => {
           callbacks.current.onToken('');
           callbacks.current.onLoadError();

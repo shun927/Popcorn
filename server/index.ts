@@ -7,8 +7,8 @@ import { z } from 'zod';
 import {
   adminPauseSchema, commentSchema, createRoomSchema, failure, inviteSchema, policySchema, roomIdSchema, success,
 } from '../shared/room';
-import type { PauseReason, PublicConfig, Result } from '../shared/room';
-import { runtimeConfig, sha256Hex, timingSafeMatch } from './config';
+import type { PauseReason, PublicConfig, PublicInfo, Result } from '../shared/room';
+import { normalizeClientIp, runtimeConfig, timingSafeMatch } from './config';
 import type { Quota } from './quota';
 import { mediaSettings } from './realtimekit';
 import type { Room } from './room';
@@ -100,6 +100,13 @@ app.use('/api/admin/*', async (c, next) => {
   await next();
 });
 
+// Lightweight metadata endpoint for legal pages (touches no Durable Objects).
+app.get('/api/info', c => {
+  const config = runtimeConfig(c.env.env);
+  const payload: PublicInfo = { reportUrl: config.reportUrl };
+  return respond(c, success(payload));
+});
+
 app.get('/api/config', async c => {
   const config = runtimeConfig(c.env.env);
   const media = mediaSettings(c.env.env);
@@ -134,41 +141,54 @@ app.post('/api/rooms', async c => {
   const config = runtimeConfig(c.env.env);
   if (!config.gateConfigured) return respond(c, failure(503, 'service_paused'));
 
-  if (config.passcode !== null) {
-    if (!body.data.passcode) return respond(c, failure(401, 'passcode_required'));
-    if (!(await timingSafeMatch(body.data.passcode, config.passcode))) {
-      return respond(c, failure(403, 'passcode_invalid'));
-    }
-  }
-
-  const clientIp = extractClientIp(c, config.local);
-  if (config.turnstile !== null) {
-    const ok = await verifyTurnstile(config.turnstile, body.data.turnstileToken, clientIp);
-    if (!ok) return respond(c, failure(403, 'turnstile_failed'));
-  }
-
+  // Check media readiness before consuming single-use Turnstile tokens.
   const media = mediaSettings(c.env.env);
   if (!media) return respond(c, failure(503, 'media_unavailable'));
 
-  const dayKey = new Date().toISOString().slice(0, 10);
-  const clientHash = clientIp ? await sha256Hex(`${dayKey}:${clientIp}`) : undefined;
-  const id = crypto.randomUUID();
+  const rawIp = extractClientIp(c, config.local);
+  const normalizedIp = rawIp ? normalizeClientIp(rawIp) : undefined;
+
+  // Verify Turnstile before checking the passcode so bots cannot brute-force passcodes.
+  if (config.turnstile !== null) {
+    const ok = await verifyTurnstile(config.turnstile, body.data.turnstileToken, rawIp);
+    if (!ok) return respond(c, failure(403, 'turnstile_failed'));
+  }
+
   const quota = c.env.quota.getByName('global');
+  if (config.passcode !== null) {
+    const allowed = await quota.checkPasscodeAllowed(normalizedIp);
+    if (!allowed) return respond(c, failure(429, 'rate_limited'));
+    if (!body.data.passcode) return respond(c, failure(401, 'passcode_required'));
+    if (!(await timingSafeMatch(body.data.passcode, config.passcode))) {
+      await quota.recordPasscodeFailure(normalizedIp);
+      return respond(c, failure(403, 'passcode_invalid'));
+    }
+    await quota.clearPasscodeFailures(normalizedIp);
+  }
+
+  const id = crypto.randomUUID();
   const reserved = await quota.reserve({
     roomId: id,
     mediaMode: media.mode,
-    clientHash,
+    clientIp: normalizedIp,
     limits: config.limits,
   });
   if (!reserved.ok) return respond(c, reserved);
 
   const room = c.env.rooms.getByName(id);
-  const result = await room.initialize(body.data.title, {
-    roomId: id,
-    durationMinutes: config.limits.durationMinutes,
-    maxViewers: config.limits.maxViewers,
-    maxPosters: config.limits.maxPosters,
-  });
+  let result: Awaited<ReturnType<Room['initialize']>>;
+  try {
+    result = await room.initialize(body.data.title, {
+      roomId: id,
+      expiresAt: reserved.data.expiresAt,
+      durationMinutes: config.limits.durationMinutes,
+      maxViewers: config.limits.maxViewers,
+      maxPosters: config.limits.maxPosters,
+    });
+  } catch (error) {
+    c.executionCtx.waitUntil(quota.cancel(id).catch(() => undefined));
+    throw error;
+  }
   if (!result.ok) {
     await quota.cancel(id);
     return respond(c, result);
@@ -244,16 +264,19 @@ app.get('/api/admin/status', async c => {
   const config = runtimeConfig(c.env.env);
   const media = mediaSettings(c.env.env);
   const quota = c.env.quota.getByName('global');
-  const [status, activeRooms] = await Promise.all([
+  const [status, activeRooms, unresolvedRooms] = await Promise.all([
     quota.getStatus(config.limits, media ? media.mode : 'unavailable'),
     quota.listActiveRooms(),
+    quota.listUnresolvedRooms(),
   ]);
   return respond(c, success({
     quota: status,
     activeRooms,
+    unresolvedRooms,
     passcodeRequired: config.passcode !== null,
     turnstileEnabled: config.turnstile !== null,
     media: media ? media.mode : 'unavailable',
+    warnings: config.warnings,
   }));
 });
 
@@ -267,7 +290,38 @@ app.put('/api/admin/pause', async c => {
 app.post('/api/admin/rooms/:id/close', async c => {
   const id = roomIdSchema.safeParse(c.req.param('id'));
   if (!id.success) return respond(c, invalid);
-  return respond(c, await c.env.rooms.getByName(id.data).forceClose());
+  const result = await c.env.rooms.getByName(id.data).forceClose();
+  if (!result.ok && result.error === 'not_found') {
+    await c.env.quota.getByName('global').cancel(id.data);
+  }
+  return respond(c, result);
+});
+
+app.post('/api/admin/close-all', async c => {
+  const quota = c.env.quota.getByName('global');
+  const [active, unresolved] = await Promise.all([
+    quota.listActiveRooms(),
+    quota.listUnresolvedRooms(),
+  ]);
+  const ids = [...new Set([...active.map(r => r.roomId), ...unresolved.map(r => r.roomId)])];
+  const closed: string[] = [];
+  const failed: string[] = [];
+  for (const id of ids) {
+    try {
+      const result = await c.env.rooms.getByName(id).forceClose();
+      if (result.ok && result.data.mediaEnded) {
+        closed.push(id);
+      } else if (!result.ok && result.error === 'not_found') {
+        await quota.cancel(id);
+        closed.push(id);
+      } else {
+        failed.push(id);
+      }
+    } catch {
+      failed.push(id);
+    }
+  }
+  return respond(c, success({ closed, failed }));
 });
 
 app.notFound(c => respond(c, failure(404, 'not_found')));
