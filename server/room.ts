@@ -4,13 +4,31 @@ import { failure, roomIdSchema, success } from '../shared/room';
 import type { Comment, MediaMode, Result, Role, RoomAccess, RoomEvent, RoomState } from '../shared/room';
 import { mediaSettings, RealtimeKitAdmin, RealtimeKitHttpError } from './realtimekit';
 
-const ROOM_DURATION = 60 * 60 * 1000;
+const DEFAULT_ROOM_DURATION_MINUTES = 60;
+const DEFAULT_MAX_VIEWERS = 10;
+const DEFAULT_MAX_POSTERS = 100;
 const CLEANUP_RETRY = 30 * 1000;
 const MAX_CLEANUP_DELAY = 15 * 60 * 1000;
 const MAX_CLEANUP_ATTEMPTS = 8;
 const CLEANUP_ATTEMPTS_KEY = 'mediaCleanupAttempts';
 const MEETING_CREATION_KEY = 'mediaMeetingCreationPending';
+const ROOM_META_KEY = 'roomMeta';
+const MEDIA_STARTED_KEY = 'mediaStarted';
+const MEDIA_PEAK_KEY = 'mediaPeakSessions';
 const RECENT_COMMENTS = 60;
+
+type RoomMeta = {
+  roomId?: string;
+  maxViewers: number;
+  maxPosters: number;
+};
+
+export type InitializeOptions = {
+  roomId?: string;
+  durationMinutes?: number;
+  maxViewers?: number;
+  maxPosters?: number;
+};
 
 type RoomRow = {
   title: string;
@@ -71,14 +89,21 @@ export class Room extends DurableObject<Cloudflare.Env> {
     `);
   }
 
-  async initialize(title: string): Promise<Result<SessionGrant>> {
+  async initialize(title: string, options?: InitializeOptions): Promise<Result<SessionGrant>> {
     const media = mediaSettings(this.env);
     if (!media) return failure(503, 'media_unavailable');
-    const expiresAt = Date.now() + ROOM_DURATION;
+    const durationMinutes = options?.durationMinutes ?? DEFAULT_ROOM_DURATION_MINUTES;
+    const meta: RoomMeta = {
+      roomId: options?.roomId,
+      maxViewers: options?.maxViewers ?? DEFAULT_MAX_VIEWERS,
+      maxPosters: options?.maxPosters ?? DEFAULT_MAX_POSTERS,
+    };
+    const expiresAt = Date.now() + durationMinutes * 60 * 1000;
     const token = crypto.randomUUID();
     const hash = await hashToken(token);
     if (this.readRoom()) return failure(409, 'bad_request');
     await this.ctx.storage.setAlarm(expiresAt);
+    await this.ctx.storage.put(ROOM_META_KEY, meta);
     if (this.readRoom()) return failure(409, 'bad_request');
     this.ctx.storage.transactionSync(() => {
       this.sql.exec(`INSERT INTO room (singleton, title, expires_at, accepting, revision, media, viewer_invite, poster_invite)
@@ -90,7 +115,11 @@ export class Room extends DurableObject<Cloudflare.Env> {
 
   async exchange(role: 'viewer' | 'poster', invite: string, previousToken?: string): Promise<Result<SessionGrant>> {
     const token = crypto.randomUUID();
-    const [hash, previousHash] = await Promise.all([hashToken(token), this.sessionHash(previousToken)]);
+    const [hash, previousHash, meta] = await Promise.all([
+      hashToken(token),
+      this.sessionHash(previousToken),
+      this.readMeta(),
+    ]);
     const room = this.activeRoom();
     if (!room.ok) return room;
     const target = role === 'viewer' ? room.data.viewer_invite : room.data.poster_invite;
@@ -101,7 +130,7 @@ export class Room extends DurableObject<Cloudflare.Env> {
     }
     const count = this.sql.exec<{ total: number }>(`SELECT count(*) AS total FROM sessions
       WHERE ${role === 'viewer' ? "role IN ('host', 'viewer')" : "role = 'poster'"}`).one().total;
-    if (count >= (role === 'viewer' ? 10 : 100)) return failure(409, 'capacity');
+    if (count >= (role === 'viewer' ? meta.maxViewers : meta.maxPosters)) return failure(409, 'capacity');
     const name = role === 'viewer' ? `参加者 ${count}` : `ゲスト ${count + 1}`;
     this.sql.exec('INSERT INTO sessions (id, secret_hash, role, name) VALUES (?, ?, ?, ?)', crypto.randomUUID(), hash, role, name);
     return success({ access: this.access(room.data, role), token });
@@ -154,6 +183,13 @@ export class Room extends DurableObject<Cloudflare.Env> {
     if (!result.ok) return result;
     if (result.data.session.role !== 'host') return failure(403, 'forbidden');
     this.markClosed(result.data.room);
+    return success({ mediaEnded: await this.finishClosure() });
+  }
+
+  async forceClose(): Promise<Result<{ mediaEnded: boolean }>> {
+    const room = this.readRoom();
+    if (!room) return failure(404, 'not_found');
+    this.markClosed(room);
     return success({ mediaEnded: await this.finishClosure() });
   }
 
@@ -212,6 +248,33 @@ export class Room extends DurableObject<Cloudflare.Env> {
 
   private readRoom(): RoomRow | undefined {
     return this.sql.exec<RoomRow>('SELECT * FROM room WHERE singleton = 1').toArray()[0];
+  }
+
+  private async readMeta(): Promise<RoomMeta> {
+    const stored = await this.ctx.storage.get<RoomMeta>(ROOM_META_KEY);
+    return stored ?? { maxViewers: DEFAULT_MAX_VIEWERS, maxPosters: DEFAULT_MAX_POSTERS };
+  }
+
+  private async settleQuota(mediaEnded: boolean): Promise<void> {
+    const meta = await this.readMeta();
+    if (!meta.roomId) return;
+    const quota = this.ctx.exports.Quota;
+    if (!quota) return;
+    const [mediaStarted, peakMediaSessions] = await Promise.all([
+      this.ctx.storage.get<boolean>(MEDIA_STARTED_KEY),
+      this.ctx.storage.get<number>(MEDIA_PEAK_KEY),
+    ]);
+    const closedAt = this.readRoom()?.closed_at ?? Date.now();
+    try {
+      await quota.getByName('global').settle(meta.roomId, {
+        closedAt,
+        peakMediaSessions: peakMediaSessions ?? 0,
+        mediaStarted: Boolean(mediaStarted),
+        mediaEnded,
+      });
+    } catch {
+      console.warn('Popcorn: quota settlement failed; reservation will expire automatically');
+    }
   }
 
   private activeRoom(): Result<RoomRow> {
@@ -292,6 +355,7 @@ export class Room extends DurableObject<Cloudflare.Env> {
       const unresolved = await storage.get<boolean>(MEETING_CREATION_KEY);
       if (unresolved) console.warn('Popcorn: potential RealtimeKit meeting could not be recovered during closure');
       await storage.deleteAlarm();
+      await this.settleQuota(!unresolved);
       return !unresolved;
     }
 
@@ -302,6 +366,7 @@ export class Room extends DurableObject<Cloudflare.Env> {
         ? 'Popcorn: RealtimeKit meeting closure stopped because credentials are unavailable'
         : 'Popcorn: RealtimeKit meeting closure reached the attempt limit');
       await storage.deleteAlarm();
+      await this.settleQuota(false);
       return false;
     }
 
@@ -315,6 +380,7 @@ export class Room extends DurableObject<Cloudflare.Env> {
       if (attempts === MAX_CLEANUP_ATTEMPTS) {
         console.warn('Popcorn: RealtimeKit meeting closure reached the attempt limit');
         await storage.deleteAlarm();
+        await this.settleQuota(false);
       } else {
         console.warn('Popcorn: RealtimeKit meeting closure will be retried');
       }
@@ -323,6 +389,7 @@ export class Room extends DurableObject<Cloudflare.Env> {
     await storage.delete(MEETING_CREATION_KEY);
     this.sql.exec('UPDATE room SET meeting_id = NULL');
     await storage.deleteAlarm();
+    await this.settleQuota(true);
     return true;
   }
 
@@ -333,6 +400,7 @@ export class Room extends DurableObject<Cloudflare.Env> {
       throw new Error('RealtimeKit meeting creation is unresolved');
     }
     await storage.put(MEETING_CREATION_KEY, true);
+    await storage.put(MEDIA_STARTED_KEY, true);
     if (!this.activeRoom().ok) {
       await storage.delete(MEETING_CREATION_KEY);
       throw new Error('Room closed before RealtimeKit meeting creation');
@@ -368,6 +436,10 @@ export class Room extends DurableObject<Cloudflare.Env> {
       const refreshed = this.activeRoom();
       if (!refreshed.ok) return refreshed;
       this.sql.exec('UPDATE sessions SET media_token = ? WHERE id = ?', token, session.id);
+      const issued = this.sql.exec<{ total: number }>(
+        'SELECT count(*) AS total FROM sessions WHERE media_token IS NOT NULL',
+      ).one().total;
+      await this.ctx.storage.put(MEDIA_PEAK_KEY, issued);
       return success({ token });
     } catch {
       return failure(502, 'media_unavailable');

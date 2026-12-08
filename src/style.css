@@ -97,9 +97,36 @@ label { display: block; font-size: .9375rem; font-weight: 700; }
 .home-create { margin-top: clamp(2rem, 9vh, 5.5rem); }
 .home-create h1 { font-size: 2rem; line-height: 1.25; }
 .home-create .intro { margin-top: .65rem; line-height: 1.7; }
-.home-create form { display: grid; gap: .55rem; margin-top: 1.85rem; }
-.home-create form button { min-height: 48px; margin-top: .45rem; }
-.home-help { margin-top: 1.5rem; padding-top: 1.15rem; border-top: 1px solid var(--line); font-size: .875rem; line-height: 1.6; }
+.home-create form { display: grid; gap: .9rem; margin-top: 1.65rem; }
+.home-create form > button[type="submit"] { min-height: 48px; margin-top: .2rem; }
+.form-field { display: grid; gap: .35rem; }
+.passcode-field { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .4rem; }
+.passcode-field button { min-height: 48px; }
+.turnstile-box { min-height: 65px; }
+.home-config-note { margin-top: .85rem; }
+.home-limits { margin-top: 1.15rem; font-size: .875rem; line-height: 1.6; }
+.home-help { margin-top: .95rem; padding-top: 1rem; border-top: 1px solid var(--line); font-size: .875rem; line-height: 1.6; }
+input:is(:user-invalid, [aria-invalid="true"]), textarea:is(:user-invalid, [aria-invalid="true"]) { border-color: var(--danger); }
+
+.site-foot { margin-top: 2rem; border-top: 1px solid var(--line); background: var(--surface); }
+.foot-content {
+  width: min(calc(100% - 3rem), 1280px);
+  margin-inline: auto;
+  padding-block: 1rem;
+  display: flex;
+  flex-wrap: wrap;
+  gap: .5rem 1.25rem;
+  font-size: .875rem;
+}
+
+.legal-page { width: min(100%, 44rem); margin-inline: auto; line-height: 1.75; }
+.legal-page h1 { font-size: 1.75rem; line-height: 1.3; }
+.legal-page h2 { margin-top: 1.6rem; margin-bottom: .45rem; font-size: 1.125rem; }
+.legal-page p + p { margin-top: .65rem; }
+.legal-page ul { margin: .4rem 0 0; padding-inline-start: 1.3rem; }
+.legal-page li + li { margin-top: .35rem; }
+.legal-note { margin-top: .5rem; font-size: .875rem; }
+.legal-back { margin-top: 2rem; }
 
 .room-frame .head-content, .room-frame .main-shell { width: min(calc(100% - 2rem), 96rem); }
 .room-frame .head-content { justify-content: start; gap: .65rem 1.2rem; padding-block: .45rem; }

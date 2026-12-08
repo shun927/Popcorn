@@ -14,6 +14,11 @@ const messages: Record<ErrorCode, string> = {
   rate_limited: '少し待ってから送信してください。',
   media_unavailable: '映像・音声サービスに接続できません。',
   internal_error: '通信に失敗しました。時間をおいて再試行してください。',
+  passcode_required: 'ホストパスコードを入力してください。',
+  passcode_invalid: 'ホストパスコードが正しくありません。',
+  turnstile_failed: 'ボット確認に失敗しました。もう一度お試しください。',
+  quota_exceeded: '現在の利用上限に達しているため、新しいルームを作成できません。時間をおいてお試しください。',
+  service_paused: '現在、新しいルームの作成を一時停止しています。',
 };
 
 export class ApiError extends Error {

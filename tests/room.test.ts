@@ -1,6 +1,6 @@
 import { env, exports } from 'cloudflare:workers';
 import { createExecutionContext, evictDurableObject, runDurableObjectAlarm, runInDurableObject } from 'cloudflare:test';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import worker, { Room } from '../server/index';
 import type { Comment, Result, RoomAccess, RoomEvent } from '../shared/room';
 
@@ -13,6 +13,13 @@ const realtimeKitEnv = {
   RTK_HOST_PRESET: 'test-host',
   RTK_VIEWER_PRESET: 'test-viewer',
 };
+
+beforeEach(async () => {
+  await runInDurableObject(exports.Quota.getByName('global'), async (_quota, state) => {
+    state.storage.sql.exec('DELETE FROM reservations; UPDATE settings SET paused = 0;');
+    await state.storage.deleteAlarm();
+  });
+});
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -206,8 +213,8 @@ it('ignores proxy headers for both Origin and Secure cookie in production mode',
       'Content-Type': 'application/json', Origin: requestOrigin, Host: 'spoof.test',
       'X-Forwarded-Host': 'spoof.test', 'X-Forwarded-Proto': 'https',
     },
-    body: JSON.stringify({ title: '本番相当' }),
-  }), { ...env, LOCAL_MODE: 'false' }, ctx);
+    body: JSON.stringify({ title: '本番相当', passcode: 'prod-pass' }),
+  }), { ...realtimeKitEnv, LOCAL_MODE: 'false', HOST_PASSCODE: 'prod-pass' }, ctx);
   expect((await send('https://spoof.test')).status).toBe(403);
   const direct = await send(url);
   expect(direct.status).toBe(200);

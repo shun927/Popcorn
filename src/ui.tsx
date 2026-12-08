@@ -12,6 +12,13 @@ export function Frame({ children, top, room = false }: { children: ReactNode; to
       </div>
     </header>
     <main className="main-shell">{children}</main>
+    {!room && <footer className="site-foot">
+      <nav className="foot-content" aria-label="案内">
+        <a href="/terms">利用規約</a>
+        <a href="/privacy">プライバシーポリシー</a>
+        <a href="/licenses">ライセンス</a>
+      </nav>
+    </footer>}
   </>;
   return room ? <div className="room-frame">{content}</div> : content;
 }
