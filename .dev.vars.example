@@ -1,0 +1,6 @@
+# Optional credentials for media testing with a dedicated RealtimeKit app.
+RTK_ACCOUNT_ID=
+RTK_APP_ID=
+RTK_API_TOKEN=
+RTK_HOST_PRESET=
+RTK_VIEWER_PRESET=
